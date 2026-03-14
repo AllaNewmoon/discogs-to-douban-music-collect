@@ -813,10 +813,10 @@
         }
       }
 
-      const suffix = "本条目由 Discogs → 豆瓣音乐 Collect 插件自动生成，如有信息错误请更正。";
+      const suffix = "如有信息错误请更正。";
       data.description = (notesText ? `${notesText}\n\n========\n\n${suffix}` : suffix).trim();
     } catch (e) {
-      data.description = "本条目由 Discogs → 豆瓣音乐 Collect 插件自动生成，如有信息错误请更正。";
+      data.description = "如有信息错误请更正。";
     }
 
     // media/label/date 兜底
