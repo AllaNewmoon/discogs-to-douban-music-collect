@@ -1,25 +1,112 @@
+const DISCOGS_API = "https://api.discogs.com";
+
+function parseDiscogsResource(url) {
+  try {
+    const parsed = new URL(url);
+    if (!/^(?:www\.)?discogs\.com$/i.test(parsed.hostname)) return null;
+    const found = parsed.pathname.match(/^\/(release|master)\/(\d+)(?:[/-]|$)/i);
+    return found ? { type: found[1].toLowerCase(), id: found[2] } : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function getDiscogsJSON(path) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const resp = await fetch(`${DISCOGS_API}${path}`, {
+      headers: { Accept: "application/vnd.discogs.v2.discogs+json" },
+      credentials: "omit",
+      signal: controller.signal
+    });
+    if (!resp.ok) throw new Error(`Discogs API HTTP ${resp.status}`);
+    return await resp.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getDiscogsLabel(url) {
+  const resource = parseDiscogsResource(url);
+  if (!resource) return { ok: false, error: "Invalid Discogs release/master URL" };
+  try {
+    let releaseId = resource.id;
+    if (resource.type === "master") {
+      const master = await getDiscogsJSON(`/masters/${resource.id}`);
+      releaseId = String(master.main_release || master.most_recent_release || "");
+      if (!/^\d+$/.test(releaseId)) throw new Error("Master release has no usable main_release ID");
+    }
+    const release = await getDiscogsJSON(`/releases/${releaseId}`);
+    const labels = (Array.isArray(release.labels) ? release.labels : [])
+      .map((entry) => typeof entry?.name === "string" ? entry.name.trim() : "")
+      .filter(Boolean);
+    if (!labels.length) return { ok: false, error: "Discogs API release has no labels" };
+    // 与页面展示的 Label 一致，选官方 release 数据的首个 label，不选 companies / distributors。
+    return { ok: true, label: labels[0], labels, source: resource.type === "master" ? "api:master-main-release" : "api:release", releaseId };
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+}
+
+// Keep legacy 0.5.2 data readable, but new drafts are separate per collection.
 const STATE_KEY = "d2d_music_draft";
+const DRAFT_PREFIX = "d2d_draft_";
+const validDraftId = (value) => typeof value === "string" && /^[a-zA-Z0-9_-]{8,80}$/.test(value);
+
+function newDraftId() {
+  if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+  // MV3 workers normally have crypto; only used on older test environments.
+  return `${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
+      if (msg?.type === "GET_DISCOGS_LABEL") {
+        sendResponse(await getDiscogsLabel(msg.url));
+        return;
+      }
+
       if (msg?.type === "SAVE_DRAFT") {
-        await chrome.storage.local.set({ [STATE_KEY]: msg.draft || null });
-        sendResponse({ ok: true });
+        if (!msg.draft || typeof msg.draft !== "object" || !["discogs", "bandcamp"].includes(msg.draft.source)) {
+          sendResponse({ ok: false, error: "Invalid source draft" });
+          return;
+        }
+        const draftId = newDraftId();
+        const draft = { ...msg.draft, draftId, createdAt: new Date().toISOString() };
+        // Both sources use Self-Released when no label could be identified.
+        if (!String(draft.label ?? "").trim()) {
+          draft.label = "Self-Released";
+          draft.labelIsDefault = true;
+        }
+        await chrome.storage.local.set({ [`${DRAFT_PREFIX}${draftId}`]: draft });
+        sendResponse({ ok: true, draftId });
         return;
       }
+
       if (msg?.type === "GET_DRAFT") {
-        const res = await chrome.storage.local.get([STATE_KEY]);
-        sendResponse({ ok: true, draft: res[STATE_KEY] || null });
+        if (msg.draftId != null && !validDraftId(msg.draftId)) {
+          sendResponse({ ok: false, error: "Invalid draft ID" });
+          return;
+        }
+        const key = msg.draftId ? `${DRAFT_PREFIX}${msg.draftId}` : STATE_KEY;
+        const result = await chrome.storage.local.get([key]);
+        sendResponse({ ok: true, draft: result[key] || null });
         return;
       }
+
       if (msg?.type === "CLEAR_DRAFT") {
-        await chrome.storage.local.remove([STATE_KEY]);
+        if (msg.draftId != null && !validDraftId(msg.draftId)) {
+          sendResponse({ ok: false, error: "Invalid draft ID" });
+          return;
+        }
+        await chrome.storage.local.remove(msg.draftId ? `${DRAFT_PREFIX}${msg.draftId}` : STATE_KEY);
         sendResponse({ ok: true });
         return;
       }
 
-      // ✅ 下载封面
       if (msg?.type === "DOWNLOAD_COVER") {
         const url = msg.url;
         const filename = msg.filename || "douban_cover.jpg";
@@ -33,167 +120,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           filename,
           saveAs: false
         });
-
         sendResponse({ ok: true, downloadId });
-        return;
-      }
-      
-      
-
-      // ✅ 解析 Discogs artist 页面，拿更完整的艺人名（优先 Real Name，其次 og:title）
-      if (msg?.type === "RESOLVE_ARTISTS") {
-        const urls = Array.isArray(msg.urls) ? msg.urls : [];
-        if (!urls.length) {
-          sendResponse({ ok: true, names: [] });
-          return;
-        }
-
-        async function fetchText(url) {
-          const res = await fetch(url, {
-            credentials: "include",
-            redirect: "follow",
-            headers: {
-              "accept": "text/html,application/xhtml+xml"
-            }
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-          return await res.text();
-        }
-
-        function decodeHtmlEntities(str) {
-          // service worker 没有 DOMParser 也能用的简易解码
-          return String(str || "")
-            .replace(/&amp;/g, "&")
-            .replace(/&quot;/g, '"')
-            .replace(/&#39;/g, "'")
-            .replace(/&lt;/g, "<")
-            .replace(/&gt;/g, ">");
-        }
-
-        function cleanName(s) {
-          return decodeHtmlEntities(String(s || ""))
-            .replace(/\s+/g, " ")
-            .replace(/[*✱]+/g, "")
-            .trim();
-        }
-
-        function parseArtistNameFromHtml(html) {
-          const src = String(html || "");
-
-          const clean = (s) =>
-            String(s || "")
-              .replace(/&amp;/g, "&")
-              .replace(/&quot;/g, '"')
-              .replace(/&#39;/g, "'")
-              .replace(/\s+/g, " ")
-              .replace(/[*✱]+/g, "")
-              .trim();
-
-          const normalize = (s) => {
-            let t = clean(s);
-
-            // 去 Discogs 尾巴
-            t = t.replace(/\s*(\||-|–|—)\s*Discogs\s*$/i, "");
-            t = t.replace(/\s*(\||-|–|—)\s*Artist\s*$/i, "");
-            t = t.replace(/\s*(\||-|–|—)\s*Profile\s*$/i, "");
-
-            // 去 (2)(3)
-            t = t.replace(/\s*\(\d+\)\s*$/g, "");
-
-            // 基本合法性判断
-            if (!t) return "";
-            if (/^discogs$/i.test(t)) return "";
-            if (!/[A-Za-z0-9\u4e00-\u9fff]/.test(t)) return "";
-            if (t.length < 2) return "";
-
-            return t;
-          };
-
-          // 1️⃣ og:title（最优）
-          {
-            const m = src.match(
-              /<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i
-            );
-            if (m?.[1]) {
-              const out = normalize(m[1]);
-              if (out) return out;
-            }
-          }
-
-          // 2️⃣ twitter:title
-          {
-            const m = src.match(
-              /<meta\s+name=["']twitter:title["']\s+content=["']([^"']+)["']/i
-            );
-            if (m?.[1]) {
-              const out = normalize(m[1]);
-              if (out) return out;
-            }
-          }
-
-          // 3️⃣ <title>
-          {
-            const m = src.match(/<title>\s*([^<]+)\s*<\/title>/i);
-            if (m?.[1]) {
-              const out = normalize(m[1]);
-              if (out) return out;
-            }
-          }
-
-          // 4️⃣ <h1>（清掉 script/style）
-          {
-            const cleaned = src
-              .replace(/<style[\s\S]*?<\/style>/gi, "")
-              .replace(/<script[\s\S]*?<\/script>/gi, "");
-            const m = cleaned.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-            if (m?.[1]) {
-              const text = clean(m[1].replace(/<[^>]+>/g, " "));
-              const out = normalize(text);
-              if (out) return out;
-            }
-          }
-
-          // 5️⃣ JSON-LD 兜底
-          {
-            const m = src.match(/"name"\s*:\s*"([^"]{2,120})"/i);
-            if (m?.[1]) {
-              const out = normalize(m[1]);
-              if (out) return out;
-            }
-          }
-
-          return "";
-        }
-
-        const names = [];
-        for (const url of urls.slice(0, 6)) {
-          try {
-            const html = await fetchText(url);
-            const n = parseArtistNameFromHtml(html);
-            if (n) names.push(n);
-          } catch (e) {
-            // 某个 artist 页面失败不影响其它
-            continue;
-          }
-        }
-
-        // 去重（保持顺序）
-        const uniq = [];
-        const seen = new Set();
-        for (const n of names) {
-          const key = n.trim();
-          if (!key || seen.has(key)) continue;
-          seen.add(key);
-          uniq.push(key);
-        }
-
-        sendResponse({ ok: true, names: uniq });
         return;
       }
 
       sendResponse({ ok: false, error: "Unknown message" });
-    } catch (e) {
-      sendResponse({ ok: false, error: String(e) });
+    } catch (error) {
+      sendResponse({ ok: false, error: String(error) });
     }
   })();
 
